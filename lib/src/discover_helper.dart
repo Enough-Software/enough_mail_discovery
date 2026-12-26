@@ -139,6 +139,10 @@ class DiscoverHelper {
       futures.add(_tryToConnect(info, isLogEnabled));
     }
     final results = await Future.wait(futures);
+    // the connections are only used to check which servers respond
+    for (final info in results) {
+      info.socket?.destroy();
+    }
     final imapInfo =
         results.firstWhereOrNull((info) => info.ready(ServerType.imap));
     final popInfo =
