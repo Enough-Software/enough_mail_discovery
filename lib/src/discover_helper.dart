@@ -61,7 +61,10 @@ class DiscoverHelper {
   static bool _isInvalidAutoConfigResponse(http.Response response) =>
       response.statusCode != 200 ||
       response.body.isEmpty ||
-      response.body.startsWith('<');
+      _htmlPage.hasMatch(response.body);
+
+  static final _htmlPage =
+      RegExp(r'^\s*<(!doctype html|html)', caseSensitive: false);
 
   /// Looks up domain referenced by the email's domain DNS MX record
   static Future<String?> discoverMxDomainFromEmail(String emailAddress) async {
