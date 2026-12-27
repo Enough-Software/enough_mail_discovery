@@ -1,6 +1,6 @@
 name: enough_mail_discovery
 description: Discover email server and their settings based on an email. Discover IMAP, POP, SMTP and related settings.
-version: 1.0.3
+version: 1.0.4
 homepage: https://github.com/Enough-Software/enough_mail_discovery
 
 environment:

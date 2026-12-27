@@ -1,3 +1,12 @@
+## 1.0.4
+
+* Fix autodiscovery to accept valid XML autoconfig responses starting with `<` while still rejecting HTML pages ([#1](https://github.com/Enough-Software/enough_mail_discovery/pull/1)).
+* Close sockets after probing mail servers to avoid leaking connections ([#2](https://github.com/Enough-Software/enough_mail_discovery/pull/2)).
+* Upgrade `xml` to 7.0.0 and raise the minimum SDK versions to Dart 3.11.5 and Flutter 3.41.7.
+* Add regression tests for autoconfig parsing and socket cleanup, simplify the example app's smoke test, and update analyzer settings.
+
+Thanks to [Saiyam Verma (@Vermasaiyam)](https://github.com/Vermasaiyam) for both autodiscovery fixes!
+
 ## 1.0.3
 * Chore: update dependencies
 
