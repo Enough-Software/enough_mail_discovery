@@ -1,8 +1,6 @@
-import 'dart:async';
 import 'dart:convert';
 
-import 'package:http/http.dart' as http;
-
+import '../http_helper.dart';
 import 'resolve_response.dart';
 import 'rrecord.dart';
 import 'rrecord_type.dart';
@@ -39,15 +37,33 @@ class DnsUtils {
     bool dnssec = false,
     DnsApiProvider provider = DnsApiProvider.google,
   }) async {
-    final url = _dnsApiProviderUrl[provider]!;
-    final uri = Uri.parse(
-        '$url?name=$name&type=${_getTypeFromType(type)}&dnssec=$dnssec');
-
-    final headers = {'Accept': 'application/dns-json'};
-
-    final httpResponse = await http.get(uri, headers: headers);
-    final response = ResolveResponse.fromJson(jsonDecode(httpResponse.body));
-    return response.answer;
+    final uri = Uri.parse(_dnsApiProviderUrl[provider]!).replace(
+      queryParameters: {
+        'name': name,
+        'type': _getTypeFromType(type),
+        'dnssec': '$dnssec',
+      },
+    );
+    final body = await HttpHelper.get(
+      uri,
+      headers: const {'Accept': 'application/dns-json'},
+    );
+    if (body == null) {
+      return null;
+    }
+    try {
+      final json = jsonDecode(body);
+      if (json is Map<String, dynamic>) {
+        return ResolveResponse.fromJson(json).answer;
+      }
+    } on FormatException {
+      return null;
+      // The generated decoder casts fields from this untrusted response.
+      // ignore: avoid_catching_errors
+    } on TypeError {
+      return null;
+    }
+    return null;
   }
 
   static String _getTypeFromType(RRecordType type) =>
@@ -100,8 +116,9 @@ class DnsUtils {
   ///
   /// Map from number to [RRecordType] enum
   ///
-  static final _intToRRecordType =
-      _rRecordTypeToInt.map((k, v) => MapEntry(v, k));
+  static final _intToRRecordType = _rRecordTypeToInt.map(
+    (k, v) => MapEntry(v, k),
+  );
 
   /// Reverse lookup for the given [ip] to determine a hostname.
   ///
@@ -115,18 +132,9 @@ class DnsUtils {
     DnsApiProvider provider = DnsApiProvider.google,
   }) async {
     final reverse = getReverseAddr(ip);
-    if (reverse == null) {
-      return null;
-    }
-
-    final url = _dnsApiProviderUrl[provider];
-    final uri = Uri.parse(
-        '$url?name=$reverse&type=${_getTypeFromType(RRecordType.PTR)}');
-    final headers = {'Accept': 'application/dns-json'};
-
-    final httpResponse = await http.get(uri, headers: headers);
-    final response = ResolveResponse.fromJson(jsonDecode(httpResponse.body));
-    return response.answer;
+    return reverse == null
+        ? null
+        : lookupRecord(reverse, RRecordType.PTR, provider: provider);
   }
 
   ///
@@ -162,9 +170,11 @@ class DnsUtils {
       ..write('\t')
       ..write(record.ttl)
       ..write('\tIN\t')
-      ..write(intToRRecordType(record.rType)
-          .toString()
-          .substring('RRecordType.'.length))
+      ..write(
+        intToRRecordType(
+          record.rType,
+        ).toString().substring('RRecordType.'.length),
+      )
       ..write('\t')
       ..write('\"')
       ..write(record.data)

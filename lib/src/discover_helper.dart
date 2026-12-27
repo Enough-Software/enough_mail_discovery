@@ -1,33 +1,19 @@
 import 'dart:async';
 
 import 'package:collection/collection.dart' show IterableExtension;
-import 'package:http/http.dart' as http;
 import 'package:universal_io/io.dart';
 import 'package:xml/xml.dart' as xml;
 
 import 'client_config.dart';
 import 'dns/dns_utils.dart';
 import 'dns/rrecord_type.dart';
+import 'http_helper.dart';
 
-/// Low-level helper methods for mail scenarios
+/// Low-level helper methods for mail discovery.
 class DiscoverHelper {
-  static const _timeout = Duration(seconds: 20);
-
   /// Extracts the domain from the email address (the part after the @)
   static String getDomainFromEmail(String emailAddress) =>
       emailAddress.substring(emailAddress.lastIndexOf('@') + 1);
-
-  /// Extracts the local part from the email address (the part before the @)
-  static String getLocalPartFromEmail(String emailAddress) =>
-      emailAddress.substring(0, emailAddress.lastIndexOf('@'));
-
-  /// Determines the user name from the given [email] address and [config]
-  static String getUserName(ServerConfig config, String email) =>
-      (config.usernameType == UsernameType.emailAddress)
-          ? email
-          : (config.usernameType == UsernameType.unknown)
-              ? config.username
-              : getLocalPartFromEmail(email);
 
   /// Automatically discovers mail configuration from sub-domain
   ///
@@ -38,82 +24,66 @@ class DiscoverHelper {
     bool isLogEnabled = false,
   }) async {
     domain ??= getDomainFromEmail(emailAddress);
-    var url =
-        'https://autoconfig.$domain/mail/config-v1.1.xml?emailaddress=$emailAddress';
-    if (isLogEnabled) {
-      print('Discover: trying $url');
+    final uri = Uri(
+      scheme: 'https',
+      host: 'autoconfig.$domain',
+      path: '/mail/config-v1.1.xml',
+      queryParameters: {'emailaddress': emailAddress},
+    );
+    final secure = await _fetchConfig(uri, isLogEnabled: isLogEnabled);
+    if (secure != null) {
+      return secure;
     }
-    var response = await _HttpHelper.httpGet(url, connectionTimeout: _timeout);
-    if (_isInvalidAutoConfigResponse(response)) {
-      url = // try insecure lookup:
-          'http://autoconfig.$domain/mail/config-v1.1.xml?emailaddress=$emailAddress';
-      if (isLogEnabled) {
-        print('Discover: trying $url');
-      }
-      response = await _HttpHelper.httpGet(url, connectionTimeout: _timeout);
-      if (_isInvalidAutoConfigResponse(response)) {
-        return null;
-      }
-    }
-    return parseClientConfig(response.body);
-  }
 
-  static bool _isInvalidAutoConfigResponse(http.Response response) =>
-      response.statusCode != 200 ||
-      response.body.isEmpty ||
-      _htmlPage.hasMatch(response.body);
-
-  static final _htmlPage =
-      RegExp(r'^\s*<(!doctype html|html)', caseSensitive: false);
-
-  /// Looks up domain referenced by the email's domain DNS MX record
-  static Future<String?> discoverMxDomainFromEmail(String emailAddress) async {
-    final domain = getDomainFromEmail(emailAddress);
-    return discoverMxDomain(domain);
+    // A separate HTTP lookup is allowed, but its result must be flagged.
+    return (await _fetchConfig(
+      uri.replace(scheme: 'http'),
+      isLogEnabled: isLogEnabled,
+    ))?..isFromInsecureSource = true;
   }
 
   /// Looks up domain referenced by the domain's DNS MX record
   static Future<String?> discoverMxDomain(String domain) async {
     final mxRecords = await DnsUtils.lookupRecord(domain, RRecordType.MX);
     if (mxRecords == null || mxRecords.isEmpty) {
-      //print('unable to read MX records for [$domain].');
       return null;
     }
-    // for (var mxRecord in mxRecords) {
-    //   print(
-    //       'mx for [$domain]: ${mxRecord.name}=${mxRecord.data}  '
-    //       '- rType=${mxRecord.rType}');
-    // }
-    var mxDomain = mxRecords.first.data;
-    final dotIndex = mxDomain.indexOf('.');
-    if (dotIndex == -1) {
+    // the record data is `<priority> <host>`, the host usually but not
+    // always ends with a dot, e.g. `10 mx.example.com.`
+    var mxHost = mxRecords.first.data.trim();
+    if (mxHost.endsWith('.')) {
+      mxHost = mxHost.substring(0, mxHost.length - 1);
+    }
+    mxHost = mxHost.split(RegExp(r'\s+')).last;
+    // remove the host name, keep the domain:
+    final dotIndex = mxHost.indexOf('.');
+    if (dotIndex == -1 || dotIndex == mxHost.length - 1) {
       return null;
     }
-    final lastDotIndex = mxDomain.lastIndexOf('.');
-    if (lastDotIndex <= dotIndex - 1) {
-      return null;
-    }
-    mxDomain = mxDomain.substring(dotIndex + 1, lastDotIndex);
-    return mxDomain;
+
+    return mxHost.substring(dotIndex + 1);
   }
 
   /// Automatically discovers mail configuration from Mozilla ISP DB
   ///
   /// Compare: https://developer.mozilla.org/en-US/docs/Mozilla/Thunderbird/Autoconfiguration
-  static Future<ClientConfig?> discoverFromIspDb(String? domain,
-      {bool isLogEnabled = false}) async {
-    //print('Querying ISP DB for $domain');
-    final url = 'https://autoconfig.thunderbird.net/v1.1/$domain';
+  static Future<ClientConfig?> discoverFromIspDb(
+    String domain, {
+    bool isLogEnabled = false,
+  }) => _fetchConfig(
+    Uri.https('autoconfig.thunderbird.net', '/v1.1/$domain'),
+    isLogEnabled: isLogEnabled,
+  );
+
+  static Future<ClientConfig?> _fetchConfig(
+    Uri uri, {
+    required bool isLogEnabled,
+  }) async {
     if (isLogEnabled) {
-      print('Discover: trying $url');
+      print('Discover: trying ${uri.origin}${uri.path}');
     }
-    final response =
-        await _HttpHelper.httpGet(url, connectionTimeout: _timeout);
-    //print('got response ${response.statusCode}');
-    if (response.statusCode != 200) {
-      return null;
-    }
-    return parseClientConfig(response.body);
+    final text = await HttpHelper.get(uri);
+    return text == null ? null : parseClientConfig(text);
   }
 
   /// Discovers settings from the list of [domains]
@@ -127,8 +97,12 @@ class DiscoverHelper {
     for (var i = 1; i < domains.length; i++) {
       _generateDomainBasedVariations(domains[i], variations);
     }
-    return discoverFromConnections(baseDomain, variations,
-        isLogEnabled: isLogEnabled);
+
+    return discoverFromConnections(
+      baseDomain,
+      variations,
+      isLogEnabled: isLogEnabled,
+    );
   }
 
   /// Discovers the settings from the given [baseDomain]
@@ -137,105 +111,104 @@ class DiscoverHelper {
     List<DiscoverConnectionInfo> connectionInfos, {
     bool isLogEnabled = false,
   }) async {
-    final futures = <Future<DiscoverConnectionInfo>>[];
-    for (final info in connectionInfos) {
-      futures.add(_tryToConnect(info, isLogEnabled));
-    }
-    final results = await Future.wait(futures);
-    // the connections are only used to check which servers respond
-    for (final info in results) {
-      info.socket?.destroy();
-    }
-    final imapInfo =
-        results.firstWhereOrNull((info) => info.ready(ServerType.imap));
-    final popInfo =
-        results.firstWhereOrNull((info) => info.ready(ServerType.pop));
-    final smtpInfo =
-        results.firstWhereOrNull((info) => info.ready(ServerType.smtp));
-    if ((imapInfo == null && popInfo == null) || (smtpInfo == null)) {
-      print('failed to find settings for $baseDomain: '
-          'imap: ${imapInfo != null ? 'ok' : 'failure'} '
-          'pop: ${popInfo != null ? 'ok' : 'failure'} '
-          'smtp: ${smtpInfo != null ? 'ok' : 'failure'} ');
+    final (:incoming, :outgoing) = await probeConnections(
+      connectionInfos,
+      isLogEnabled: isLogEnabled,
+    );
+    if (incoming == null || outgoing == null) {
       return null;
     }
-    final preferredIncomingInfo = (imapInfo?.isSecure ?? false)
-        ? imapInfo!
-        : (popInfo?.isSecure ?? false)
-            ? popInfo!
-            : imapInfo ?? popInfo!;
-    if (isLogEnabled) {
-      print('');
-      print('found mail server for $baseDomain:');
-      print('incoming: ${preferredIncomingInfo.host}:'
-          '${preferredIncomingInfo.port} '
-          '(${preferredIncomingInfo.serverType})');
-      print('outgoing: ${smtpInfo.host}:${smtpInfo.port} '
-          '(${smtpInfo.serverType})');
-    }
-    final incoming = ServerConfig(
-      hostname: preferredIncomingInfo.host,
-      port: preferredIncomingInfo.port,
-      type: preferredIncomingInfo.serverType,
-      socketType:
-          preferredIncomingInfo.isSecure ? SocketType.ssl : SocketType.starttls,
-      usernameType: UsernameType.unknown,
-      authentication: Authentication.unknown,
-    );
-    final outgoing = ServerConfig(
-      hostname: smtpInfo.host,
-      port: smtpInfo.port,
-      type: smtpInfo.serverType,
-      socketType: smtpInfo.isSecure ? SocketType.ssl : SocketType.starttls,
-      usernameType: UsernameType.unknown,
-      authentication: Authentication.unknown,
-    );
-    final config = ClientConfig(version: '1')
-      ..emailProviders = [
+    final provider =
         ConfigEmailProvider(
-          displayName: baseDomain,
-          domains: [baseDomain],
-          displayShortName: baseDomain,
-          id: baseDomain,
-          incomingServers: [incoming],
-          outgoingServers: [outgoing],
-        )
-          ..preferredIncomingServer = incoming
-          ..preferredIncomingImapServer =
-              incoming.type == ServerType.imap ? incoming : null
-          ..preferredIncomingPopServer =
-              incoming.type == ServerType.pop ? incoming : null
-          ..preferredOutgoingServer = outgoing
-          ..preferredOutgoingSmtpServer = outgoing,
-      ];
-    return config;
+            id: baseDomain,
+            domains: [baseDomain],
+            displayName: baseDomain,
+            displayShortName: baseDomain,
+          )
+          ..addIncomingServer(incoming)
+          ..addOutgoingServer(outgoing);
+    return ClientConfig(version: '1', emailProviders: [provider]);
   }
 
-  static Future<DiscoverConnectionInfo> _tryToConnect(
-      DiscoverConnectionInfo info, bool isLogEnabled) async {
+  /// Probes common ports for the specified hosts independently.
+  static Future<({ServerConfig? incoming, ServerConfig? outgoing})> probeHosts({
+    String? incomingHost,
+    String? outgoingHost,
+    bool isLogEnabled = false,
+  }) {
+    final candidates = <DiscoverConnectionInfo>[];
+    if (incomingHost != null) {
+      addIncomingVariations(incomingHost, candidates);
+    }
+    if (outgoingHost != null) {
+      addOutgoingVariations(outgoingHost, candidates);
+    }
+    return probeConnections(candidates, isLogEnabled: isLogEnabled);
+  }
+
+  /// Probes explicit endpoints and picks the preferred server for each side.
+  static Future<({ServerConfig? incoming, ServerConfig? outgoing})>
+  probeConnections(
+    List<DiscoverConnectionInfo> candidates, {
+    bool isLogEnabled = false,
+  }) async {
+    final results = await Future.wait(
+      candidates.map((info) => _tryToConnect(info, isLogEnabled: isLogEnabled)),
+    );
+    final imap = results.firstWhereOrNull(
+      (result) => result?.type == ServerType.imap,
+    );
+    final pop = results.firstWhereOrNull(
+      (result) => result?.type == ServerType.pop,
+    );
+    final smtp = results.firstWhereOrNull(
+      (result) => result?.type == ServerType.smtp,
+    );
+    final incoming = imap != null && imap.isSecureSocket
+        ? imap
+        : pop != null && pop.isSecureSocket
+        ? pop
+        : imap ?? pop;
+    return (incoming: incoming, outgoing: smtp);
+  }
+
+  static Future<ServerConfig?> _tryToConnect(
+    DiscoverConnectionInfo info, {
+    required bool isLogEnabled,
+  }) async {
     try {
-      // ignore: close_sinks
-      final socket = info.isSecure
-          ? await SecureSocket.connect(info.host, info.port,
-              timeout: const Duration(seconds: 10))
-          : await Socket.connect(info.host, info.port,
-              timeout: const Duration(seconds: 10));
-      info.socket = socket;
+      const timeout = Duration(seconds: 10);
+      (info.isSecure
+              ? await SecureSocket.connect(
+                  info.host,
+                  info.port,
+                  timeout: timeout,
+                )
+              : await Socket.connect(info.host, info.port, timeout: timeout))
+          .destroy();
       if (isLogEnabled) {
         print('success at ${info.host}:${info.port}');
       }
+      return ServerConfig(
+        hostname: info.host,
+        port: info.port,
+        type: info.serverType,
+        socketType: info.isSecure ? SocketType.ssl : SocketType.starttls,
+        usernameType: UsernameType.unknown,
+        authentication: Authentication.unknown,
+      );
     } on Exception {
-      // ignore connection error
       if (isLogEnabled) {
         print('failed at ${info.host}:${info.port}');
       }
+      return null;
     }
-    return info;
   }
 
   static List<DiscoverConnectionInfo> _generateDomainBasedVariations(
-      String? baseDomain,
-      [List<DiscoverConnectionInfo>? infos]) {
+    String? baseDomain, [
+    List<DiscoverConnectionInfo>? infos,
+  ]) {
     infos ??= <DiscoverConnectionInfo>[];
     var host = 'imap.$baseDomain';
     addIncomingVariations(host, infos);
@@ -249,12 +222,15 @@ class DiscoverHelper {
     addOutgoingVariations(host, infos);
     host = 'out.$baseDomain';
     addOutgoingVariations(host, infos);
+
     return infos;
   }
 
   /// Adds common incoming variations
   static void addIncomingVariations(
-      String host, List<DiscoverConnectionInfo> infos) {
+    String host,
+    List<DiscoverConnectionInfo> infos,
+  ) {
     infos
       ..add(DiscoverConnectionInfo(host, 993, ServerType.imap, isSecure: true))
       ..add(DiscoverConnectionInfo(host, 143, ServerType.imap, isSecure: false))
@@ -264,7 +240,9 @@ class DiscoverHelper {
 
   /// Adds common outgoing variations
   static void addOutgoingVariations(
-      String host, List<DiscoverConnectionInfo> infos) {
+    String host,
+    List<DiscoverConnectionInfo> infos,
+  ) {
     infos
       ..add(DiscoverConnectionInfo(host, 465, ServerType.smtp, isSecure: true))
       ..add(DiscoverConnectionInfo(host, 587, ServerType.smtp, isSecure: false))
@@ -275,21 +253,23 @@ class DiscoverHelper {
   ///
   /// Compare: https://wiki.mozilla.org/Thunderbird:Autoconfiguration:ConfigFileFormat
   static ClientConfig? parseClientConfig(String definition) {
-    //print(definition);
+    if (!definition.trimLeft().startsWith('<')) {
+      return null;
+    }
     final config = ClientConfig();
     try {
       final document = xml.XmlDocument.parse(definition);
       for (final node in document.children) {
         if (node is xml.XmlElement && node.name.local == 'clientConfig') {
-          final versionAttributes =
-              node.attributes.where((a) => a.name.local == 'version');
-          if (versionAttributes.isNotEmpty) {
-            config.version = versionAttributes.first.value;
-          } else {
-            config.version = '1.1';
-          }
+          final versionAttributes = node.attributes.where(
+            (a) => a.name.local == 'version',
+          );
+          config.version = versionAttributes.isNotEmpty
+              ? versionAttributes.first.value
+              : '1.1';
           final providerNodes = node.children.where(
-              (c) => c is xml.XmlElement && c.name.local == 'emailProvider');
+            (c) => c is xml.XmlElement && c.name.local == 'emailProvider',
+          );
           for (final providerNode in providerNodes) {
             if (providerNode is xml.XmlElement) {
               final provider = ConfigEmailProvider();
@@ -308,16 +288,19 @@ class DiscoverHelper {
                       provider.displayShortName = providerChild.innerText;
                       break;
                     case 'incomingServer':
-                      provider
-                          .addIncomingServer(_parseServerConfig(providerChild));
+                      provider.addIncomingServer(
+                        _parseServerConfig(providerChild),
+                      );
                       break;
                     case 'outgoingServer':
-                      provider
-                          .addOutgoingServer(_parseServerConfig(providerChild));
+                      provider.addOutgoingServer(
+                        _parseServerConfig(providerChild),
+                      );
                       break;
                     case 'documentation':
-                      provider.documentationUrl ??=
-                          providerChild.getAttribute('url');
+                      provider.documentationUrl ??= providerChild.getAttribute(
+                        'url',
+                      );
                       break;
                   }
                 }
@@ -328,46 +311,152 @@ class DiscoverHelper {
           break;
         }
       }
-    } catch (e) {
-      print(e);
-      print('unable to parse: \n$definition\n');
+    } on xml.XmlException {
+      return null;
     }
     if (config.isNotValid) {
       return null;
     }
+
     return config;
   }
 
   static ServerConfig _parseServerConfig(xml.XmlElement serverElement) {
-    final server = ServerConfig()
-      ..typeName = serverElement.getAttribute('type') ?? 'unknown';
-    for (final childNode in serverElement.children) {
-      if (childNode is xml.XmlElement) {
-        final text = childNode.innerText;
-        switch (childNode.name.local) {
-          case 'hostname':
-            server.hostname = text;
-            break;
-          case 'port':
-            server.port = int.tryParse(text);
-            break;
-          case 'socketType':
-            server.socketTypeName = text;
-            break;
-          case 'authentication':
-            if (server.authentication != null) {
-              server.authenticationAlternativeName = text;
-            } else {
-              server.authenticationName = text;
-            }
-            break;
-          case 'username':
-            server.username = text;
-            break;
-        }
+    final typeName = serverElement.getAttribute('type');
+    final children = serverElement.children
+        .whereType<xml.XmlElement>()
+        .toList();
+    final hostname = children
+        .firstWhereOrNull((e) => e.name.local == 'hostname')
+        ?.innerText;
+    final port = children
+        .firstWhereOrNull((e) => e.name.local == 'port')
+        ?.innerText;
+    final socketTypeName = children
+        .firstWhereOrNull((e) => e.name.local == 'socketType')
+        ?.innerText;
+    final authenticationElements = children
+        .where((e) => e.name.local == 'authentication')
+        .toList();
+    final authenticationName = authenticationElements.isNotEmpty
+        ? authenticationElements.first.innerText
+        : null;
+    final authenticationAlternativeName = authenticationElements.length > 1
+        ? authenticationElements.last.innerText
+        : null;
+    final username = children
+        .firstWhereOrNull((e) => e.name.local == 'username')
+        ?.innerText;
+
+    final serverType = _serverTypeFromText(typeName);
+
+    int defaultPort() {
+      switch (serverType) {
+        case ServerType.imap:
+          return 143;
+        case ServerType.pop:
+          return 110;
+        case ServerType.smtp:
+          return 25;
+        default:
+          return 0;
       }
     }
-    return server;
+
+    return ServerConfig(
+      type: serverType,
+      hostname: hostname ?? '',
+      port: port != null ? int.tryParse(port) ?? 0 : defaultPort(),
+      socketType: _socketTypeFromText(socketTypeName),
+      authentication: _authenticationFromText(authenticationName),
+      authenticationAlternative: authenticationAlternativeName == null
+          ? null
+          : _authenticationFromText(authenticationAlternativeName),
+      usernameType: _usernameTypeFromText(username),
+    );
+  }
+
+  static ServerType _serverTypeFromText(String? text) {
+    ServerType type;
+    switch (text?.toLowerCase()) {
+      case 'imap':
+        type = ServerType.imap;
+        break;
+      case 'pop3':
+        type = ServerType.pop;
+        break;
+      case 'smtp':
+        type = ServerType.smtp;
+        break;
+      default:
+        type = ServerType.unknown;
+    }
+
+    return type;
+  }
+
+  static SocketType _socketTypeFromText(String? text) {
+    SocketType type;
+    switch (text?.toUpperCase()) {
+      case 'SSL':
+        type = SocketType.ssl;
+        break;
+      case 'STARTTLS':
+        type = SocketType.starttls;
+        break;
+      case 'PLAIN':
+        type = SocketType.plain;
+        break;
+      default:
+        type = SocketType.unknown;
+    }
+
+    return type;
+  }
+
+  static Authentication _authenticationFromText(String? text) {
+    switch (text?.toLowerCase()) {
+      case 'oauth2':
+        return Authentication.oauth2;
+      // cSpell: disable-next-line
+      case 'password-cleartext':
+        return Authentication.passwordClearText;
+      case 'plain':
+        return Authentication.plain;
+      case 'password-encrypted':
+        return Authentication.passwordEncrypted;
+      case 'secure':
+        return Authentication.secure;
+      // cSpell: ignore ntlm
+      case 'ntlm':
+        return Authentication.ntlm;
+      // cSpell: ignore gsapi
+      case 'gsapi':
+        return Authentication.gsapi;
+      case 'client-ip-address':
+        return Authentication.clientIpAddress;
+      case 'tls-client-cert':
+        return Authentication.tlsClientCert;
+      case 'smtp-after-pop':
+        return Authentication.smtpAfterPop;
+      case 'none':
+        return Authentication.none;
+      default:
+        return Authentication.unknown;
+    }
+  }
+
+  static UsernameType _usernameTypeFromText(String? text) {
+    switch (text?.toUpperCase()) {
+      case '%EMAILADDRESS%':
+        return UsernameType.emailAddress;
+      case '%EMAILLOCALPART%':
+        return UsernameType.emailLocalPart;
+      case '%REALNAME%':
+        return UsernameType.realName;
+      default:
+        return UsernameType.unknown;
+    }
   }
 }
 
@@ -392,22 +481,4 @@ class DiscoverConnectionInfo {
 
   /// The server type
   final ServerType serverType;
-
-  /// The used socket, when not null the caller is required to close it
-  Socket? socket;
-
-  /// Checks if the server is ready to be used
-  bool ready(ServerType type) => serverType == type && socket != null;
-}
-
-class _HttpHelper {
-  static Future<http.Response> httpGet(String url,
-      {Duration? connectionTimeout}) async {
-    try {
-      final response = await http.get(Uri.parse(url));
-      return response;
-    } catch (_) {
-      return http.Response('', 400);
-    }
-  }
 }
