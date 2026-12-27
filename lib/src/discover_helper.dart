@@ -61,7 +61,10 @@ class DiscoverHelper {
   static bool _isInvalidAutoConfigResponse(http.Response response) =>
       response.statusCode != 200 ||
       response.body.isEmpty ||
-      response.body.startsWith('<');
+      _htmlPage.hasMatch(response.body);
+
+  static final _htmlPage =
+      RegExp(r'^\s*<(!doctype html|html)', caseSensitive: false);
 
   /// Looks up domain referenced by the email's domain DNS MX record
   static Future<String?> discoverMxDomainFromEmail(String emailAddress) async {
@@ -139,6 +142,10 @@ class DiscoverHelper {
       futures.add(_tryToConnect(info, isLogEnabled));
     }
     final results = await Future.wait(futures);
+    // the connections are only used to check which servers respond
+    for (final info in results) {
+      info.socket?.destroy();
+    }
     final imapInfo =
         results.firstWhereOrNull((info) => info.ready(ServerType.imap));
     final popInfo =
