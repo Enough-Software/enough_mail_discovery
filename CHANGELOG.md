@@ -1,3 +1,11 @@
+## 2.0.0
+
+* **Breaking:** Adopt the `enough_mail` configuration API and JSON format. `ServerConfig` is now immutable, its core fields are required and non-nullable, and `ServerConfig.empty()` and `copyWith()` are available.
+* Add `Discover.probeHosts()` to probe known incoming and outgoing hosts independently, without a mail account or credentials.
+* Bound discovery HTTP requests by time, body size (1 MiB), and redirect count; reject HTTPS downgrades and mark results obtained via the HTTP fallback with `ClientConfig.isFromInsecureSource`.
+* `forceSslConnection` updates all preferred server settings. Browsers automatically skip socket probing and reject redirects that cannot be checked, rather than following them automatically.
+* The package and its unit tests can run on the Dart SDK without Flutter.
+
 ## 1.0.4
 
 * Fix autodiscovery to accept valid XML autoconfig responses starting with `<` while still rejecting HTML pages ([#1](https://github.com/Enough-Software/enough_mail_discovery/pull/1)).

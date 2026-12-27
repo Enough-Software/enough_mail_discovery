@@ -9,7 +9,7 @@ Add this dependency your _pubspec.yaml_ file:
 
 ```
 dependencies:
-  enough_mail_discovery: ^1.0.0
+  enough_mail_discovery: ^2.0.0
 ```
 The latest version or `enough_mail_discovery` is [![enough_mail_discovery version](https://img.shields.io/pub/v/enough_mail_discovery.svg)](https://pub.dartlang.org/packages/enough_mail_discovery).
 
@@ -27,15 +27,15 @@ Just call `Discover.discover(String emailAddress)` to resolve the email address:
 ```dart
   /// Tries to discover mail settings for the specified [emailAddress].
   ///
-  /// Optionally set [forceSslConnection] to `true` when not encrypted
-  /// connections should not be allowed.
+  /// Set [forceSslConnection] to `true` to use implicit TLS in the returned
+  /// preferred server settings. Check [ClientConfig.isFromInsecureSource]
+  /// separately before trusting the configuration.
   ///
   /// Set [isLogEnabled] to `true` to output debugging information during
   /// the discovery process.
   ///
-  /// Set [isWeb] to `true` when running on the web platform. Use the
-  /// `kIsWeb` constant from `package:flutter/foundation.dart` when called
-  /// from Flutter.
+  /// Set [isWeb] to `true` to skip socket probing. Browsers skip it
+  /// automatically.
   static Future<ClientConfig?> discover(
     String emailAddress, {
     bool forceSslConnection = false,
@@ -70,6 +70,26 @@ void main() async {
 }
 
 ```
+
+### Probe known mail hosts
+
+Use `Discover.probeHosts(incomingHost: 'imap.example.com', outgoingHost: 'smtp.example.com')`
+when you know the hostnames but not the ports or connection settings. You can
+supply either host independently. The result has nullable `incoming` and
+`outgoing` fields. Probing does not send credentials or verify STARTTLS support
+on non-TLS ports; it is unavailable in browsers.
+
+### Migrating from 1.x
+
+`ServerConfig` is immutable. Supply all required fields when constructing it,
+use `const ServerConfig.empty()` for an incomplete configuration, and use
+`copyWith(...)` instead of assigning to its fields. JSON now uses the same keys
+as `enough_mail`: the fields such as `type`, `socketType`, and `usernameType`
+are stored, while derived display fields such as `typeName` and `username`
+are not. Fill in required values in older JSON records if they were null.
+
+In browsers, discovery requests that redirect are treated as failed lookups:
+browser clients cannot check the redirect destination before following it.
 
 ## Tool Usage
 
